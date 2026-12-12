@@ -1,5 +1,5 @@
 /*
- * Quantumult X · 节点解锁检测 v0.1.3 (简化显示候选)
+ * Quantumult X · 节点解锁检测 v0.1.5 (不支持格式统一)
  * [task_local]
  * event-interaction node-unlock-check.js, tag=节点解锁检测, img-url=checkmark.seal.system, enabled=true
  * Reference: Quantumult X official sample-task.js / sample-configuration-api.js;
@@ -43,7 +43,7 @@
     if (r.state === 'full') return '完整支持'+f+' 🎉';
     if (r.state === 'partial') return '仅自制剧'+f+' ⚠️';
     if (['yes','probePass','geoPass','login','regionOffer'].includes(r.state)) return '支持'+f+' 🎉';
-    return '不支持'+f+' 🚫';
+    return '不支持 🚫';
   }
   function finish() {
     if (finished) return;
@@ -164,26 +164,48 @@
     return result('unknown',c);
   }
   async function gemini() {
-    // Common node regions explicitly listed in Google Gemini web availability (2026-12-13).
-    // This is a positive-only subset; absence is never a negative verdict.
+    // Anonymous web eligibility signals; not proof of authenticated chat.
+    // Positive-only subset of Google's published Gemini web availability.
     const known=new Set('JP US SG KR TW HK MO GB DE FR CA AU NZ NL SE CH IT ES IN TH VN MY ID PH AE BR MX ZA IE FI NO DK PL PT AT BE CZ GR TR IL'.split(' '));
-    const probes=await Promise.all(['https://gemini.google.com/','https://gemini.google.com/app?hl=en'].map(u=>safe(()=>follow(u,{headers:pageHeaders},['gemini.google.com'],x=>blocked(x)||challenge(x)||/no_access/i.test(x.headers.location||'')))));
+    const urls=['https://gemini.google.com/','https://gemini.google.com/app?hl=en'];
+    const redirect=r=>[301,302,303,307,308].includes(r.status)?absoluteLocation(r.headers.location,r.url||urls[0]):'';
+    const deny=r=>blocked(r)||/^(?:https:\/\/gemini\.google\.com)?\/[^?#]*\bno_access(?:[/?#]|$)/i.test(r.headers.location||'')||/45631641\s*,\s*null\s*,\s*false/.test(r.body)||/gemini (?:isn't|is not|isn’t) available|gemini is not supported in your (?:country|region)/i.test(r.body);
+    const googleWall=r=>{
+      const u=redirect(r), h=host(u);
+      return ((h==='google.com'||h==='www.google.com'||h==='gemini.google.com')&&/^https:\/\/[^/]+\/sorry(?:[/?#]|$)/i.test(u))||h==='consent.google.com'||h==='consent.youtube.com';
+    };
+    function loginRedirect(r) {
+      const u=redirect(r);
+      if(host(u)!=='accounts.google.com'||!/^https:\/\/accounts\.google\.com\/(?:ServiceLogin|v3\/signin\/identifier|signin\/v2\/identifier|signin|AccountChooser)(?:[/?#]|$)/i.test(u)) return false;
+      // Only recognize a Google sign-in transition explicitly returning to Gemini.
+      // No authentication request, cookies, query values or credentials are retained.
+      const raw=match(u,/[?&]continue=([^&#]+)/i);
+      let target='';try{target=decodeURIComponent(raw);}catch(_){}
+      return host(target)==='gemini.google.com'&&/^https:\/\/gemini\.google\.com(?:[/?#]|$)/i.test(target)&&!/\bno_access(?:[/?#]|$)/i.test(target);
+    }
+    const probes=await Promise.all(urls.map(u=>safe(()=>follow(u,{headers:pageHeaders},['gemini.google.com'],x=>deny(x)||challenge(x)||googleWall(x)||loginRedirect(x)))));
     if(probes.every(r=>r.state==='timeout')) return {state:'timeout'};
     const evidence=probes.map(r=>{
       if(r.state) return {};
-      const c=country(match(r.body,/,\s*2,\s*1,\s*200,\s*"([A-Z]{3})"/));
-      if(challenge(r)) return {c,waf:true};
-      const no=blocked(r)||/^(?:https:\/\/gemini\.google\.com)?\/[^?#]*\bno_access(?:[/?#]|$)/i.test(r.headers.location||'')||/45631641\s*,\s*null\s*,\s*false/.test(r.body)||/gemini (?:isn't|is not|isn’t) available|gemini is not supported in your (?:country|region)/i.test(r.body);
-      const good=ok(r)&&!no&&/gemini/i.test(r.body);
-      return {c,no,yes:ok(r)&&!no&&/45631641\s*,\s*null\s*,\s*true/.test(r.body),good};
+      const c=country(match(r.body,/\,\s*2,\s*1,\s*200,\s*"([A-Z]{3})"/));
+      if(deny(r)) return {c,no:true};
+      if(challenge(r)||googleWall(r)) return {c,waf:true};
+      const yes=ok(r)&&/45631641\s*,\s*null\s*,\s*true/.test(r.body);
+      const page=ok(r)&&/gemini/i.test(r.body)&&!!c&&known.has(c);
+      const login=loginRedirect(r);
+      return {c,yes,page,login};
     });
-    const c=evidence.find(x=>x.c)?.c;
-    if(evidence.some(x=>x.no)&&evidence.some(x=>x.yes||x.good)) return result('conflict',c);
-    if(evidence.some(x=>x.no)) return result('no',c);
-    if(evidence.some(x=>x.yes)) return result('yes',c);
+    const regions=[...new Set(evidence.map(x=>x.c).filter(Boolean))];
+    const c=regions.length===1?regions[0]:'';
+    const positive=evidence.some(x=>x.yes||x.page||x.login);
+    // Explicit denial and contradictory regional readings must not become positive.
+    if(evidence.some(x=>x.no)) return result(positive?'conflict':'no',c);
+    if(regions.length>1) return result('conflict');
+    if(evidence.some(x=>x.yes||x.page)) return result('geoPass',c);
+    // A verified Gemini-targeted login is a weaker positive network signal.
+    // Do not let it override a challenge or a recognized but unlisted service region.
     if(evidence.some(x=>x.waf)) return result('waf',c);
-    // Region recognition + two successful web pages + official positive list. Not app/chat verification.
-    if(c&&known.has(c)&&evidence.every(x=>x.good&&x.c===c)) return result('geoPass',c);
+    if(evidence.some(x=>x.login)&&(!c||known.has(c))) return result('login',c);
     return result('unrecognized',c);
   }
   async function claude() {
