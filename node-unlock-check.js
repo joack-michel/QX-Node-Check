@@ -1,5 +1,5 @@
 /*
- * Quantumult X · 节点解锁检测 v0.1.5 (不支持格式统一)
+ * Quantumult X · 节点解锁检测 v0.1.6 (Gemini iOS 探测候选)
  * [task_local]
  * event-interaction node-unlock-check.js, tag=节点解锁检测, img-url=checkmark.seal.system, enabled=true
  * Reference: Quantumult X official sample-task.js / sample-configuration-api.js;
@@ -163,49 +163,44 @@
     if(web.state==='timeout'&&!ios) return {state:'timeout'};
     return result('unknown',c);
   }
-  async function gemini() {
-    // Anonymous web eligibility signals; not proof of authenticated chat.
-    // Positive-only subset of Google's published Gemini web availability.
-    const known=new Set('JP US SG KR TW HK MO GB DE FR CA AU NZ NL SE CH IT ES IN TH VN MY ID PH AE BR MX ZA IE FI NO DK PL PT AT BE CZ GR TR IL'.split(' '));
-    const urls=['https://gemini.google.com/','https://gemini.google.com/app?hl=en'];
-    const redirect=r=>[301,302,303,307,308].includes(r.status)?absoluteLocation(r.headers.location,r.url||urls[0]):'';
-    const deny=r=>blocked(r)||/^(?:https:\/\/gemini\.google\.com)?\/[^?#]*\bno_access(?:[/?#]|$)/i.test(r.headers.location||'')||/45631641\s*,\s*null\s*,\s*false/.test(r.body)||/gemini (?:isn't|is not|isn’t) available|gemini is not supported in your (?:country|region)/i.test(r.body);
-    const googleWall=r=>{
-      const u=redirect(r), h=host(u);
-      return ((h==='google.com'||h==='www.google.com'||h==='gemini.google.com')&&/^https:\/\/[^/]+\/sorry(?:[/?#]|$)/i.test(u))||h==='consent.google.com'||h==='consent.youtube.com';
+  async function gemini(geoJob) {
+    // iOS network screening, not a logged-in chat test. Community-reported app hosts:
+    // https://github.com/MetaCubeX/meta-rules-dat/issues/170
+    // https://github.com/blackmatrix7/ios_rule_script/issues/1602
+    // Positive-only common node regions from Google's iOS mobile availability list:
+    // https://support.google.com/gemini/answer/14579026?co=GENIE.Platform%3DiOS&hl=en
+    const mobileRegions=new Set('JP US SG KR TW GB DE FR CA AU NZ NL SE CH IT ES IN TH VN MY ID PH AE BR MX ZA IE FI NO DK PL PT AT BE CZ GR TR IL'.split(' '));
+    const urls=['https://robinfrontend-pa.googleapis.com/','https://webchannel-robinfrontend-pa.googleapis.com/'];
+    const [app,web,geo]=await Promise.all([
+      Promise.all(urls.map(u=>safe(()=>request(u,{headers:{Accept:'application/json,text/html;q=0.9,*/*;q=0.8'}})))),
+      safe(()=>request('https://gemini.google.com/app?hl=en',{headers:pageHeaders})),
+      geoJob
+    ]);
+    const exit=typeof geo==='string'?country(geo):'';
+    const inspect=r=>{
+      if(r.state) return {timeout:r.state==='timeout'};
+      const e=json(r.body)?.error;
+      const reason=Array.isArray(e?.details)?e.details.map(d=>String(d?.reason||'')).join(' '):'';
+      if(blocked(r)||/unsupported[-_ ](?:country|region|location)|location[-_ ]not[-_ ]supported|region[-_ ]not[-_ ]supported|country[-_ ]not[-_ ]supported/i.test(reason+' '+String(e?.message||''))) return {deny:true};
+      if(challenge(r)||r.status===429) return {waf:true};
+      // An unauthenticated root can return 401 or 404. These are transport
+      // signals only; require recognizable Google responses, not any HTTP code.
+      const structured=e&&Number(e.code)===r.status&&((r.status===401&&e.status==='UNAUTHENTICATED')||(r.status===404&&e.status==='NOT_FOUND'));
+      const googleServer=/^(?:ESF|GSE|gws|scaffolding on HTTPServer2)(?:\s|$)/i.test(r.headers.server||'');
+      const google404=r.status===404&&(googleServer||(/<title>[^<]*Error 404 \(Not Found\)/i.test(r.body)&&/google\.com/i.test(r.body)));
+      return {reach:!!(structured||google404)};
     };
-    function loginRedirect(r) {
-      const u=redirect(r);
-      if(host(u)!=='accounts.google.com'||!/^https:\/\/accounts\.google\.com\/(?:ServiceLogin|v3\/signin\/identifier|signin\/v2\/identifier|signin|AccountChooser)(?:[/?#]|$)/i.test(u)) return false;
-      // Only recognize a Google sign-in transition explicitly returning to Gemini.
-      // No authentication request, cookies, query values or credentials are retained.
-      const raw=match(u,/[?&]continue=([^&#]+)/i);
-      let target='';try{target=decodeURIComponent(raw);}catch(_){}
-      return host(target)==='gemini.google.com'&&/^https:\/\/gemini\.google\.com(?:[/?#]|$)/i.test(target)&&!/\bno_access(?:[/?#]|$)/i.test(target);
-    }
-    const probes=await Promise.all(urls.map(u=>safe(()=>follow(u,{headers:pageHeaders},['gemini.google.com'],x=>deny(x)||challenge(x)||googleWall(x)||loginRedirect(x)))));
-    if(probes.every(r=>r.state==='timeout')) return {state:'timeout'};
-    const evidence=probes.map(r=>{
-      if(r.state) return {};
-      const c=country(match(r.body,/\,\s*2,\s*1,\s*200,\s*"([A-Z]{3})"/));
-      if(deny(r)) return {c,no:true};
-      if(challenge(r)||googleWall(r)) return {c,waf:true};
-      const yes=ok(r)&&/45631641\s*,\s*null\s*,\s*true/.test(r.body);
-      const page=ok(r)&&/gemini/i.test(r.body)&&!!c&&known.has(c);
-      const login=loginRedirect(r);
-      return {c,yes,page,login};
-    });
-    const regions=[...new Set(evidence.map(x=>x.c).filter(Boolean))];
-    const c=regions.length===1?regions[0]:'';
-    const positive=evidence.some(x=>x.yes||x.page||x.login);
-    // Explicit denial and contradictory regional readings must not become positive.
-    if(evidence.some(x=>x.no)) return result(positive?'conflict':'no',c);
-    if(regions.length>1) return result('conflict');
-    if(evidence.some(x=>x.yes||x.page)) return result('geoPass',c);
-    // A verified Gemini-targeted login is a weaker positive network signal.
-    // Do not let it override a challenge or a recognized but unlisted service region.
-    if(evidence.some(x=>x.waf)) return result('waf',c);
-    if(evidence.some(x=>x.login)&&(!c||known.has(c))) return result('login',c);
+    const signals=app.map(inspect);
+    if(signals.some(x=>x.deny)) return NO;
+    if(signals.some(x=>x.waf)) return result('waf');
+    if(signals.every(x=>x.timeout)) return {state:'timeout'};
+    // No app-specific region is exposed by these root responses. Display only
+    // an independently reported Gemini web region when it agrees with egress.
+    const webRegion=!web.state&&ok(web)&&!challenge(web)&&!blocked(web)&&/gemini/i.test(web.body)?country(match(web.body,/,\s*2,\s*1,\s*200,\s*"([A-Z]{3})"/)):'';
+    const c=webRegion===exit?webRegion:'';
+    // App endpoints reachable + officially listed egress region = practical
+    // screening heuristic. Web denial/login/timeout does not veto it.
+    if(mobileRegions.has(exit)&&signals.every(x=>x.reach)) return result('probePass',c);
     return result('unrecognized',c);
   }
   async function claude() {
@@ -316,9 +311,10 @@
   const watchdog=setTimeout(()=>{completed.forEach((done,i)=>{if(!done)rows[i]={state:'timeout'};});finish();},20000);
   try {
     if (!(await resolvePolicy())) return;
-    const jobs=[chatGPT,gemini,claude,netflix,disney,youtube,tiktok];
+    const geoJob=safe(async()=>{landing=await exitCountry();return landing;});
+    const jobs=[chatGPT,()=>gemini(geoJob),claude,netflix,disney,youtube,tiktok];
     await Promise.all([
-      safe(async()=>{landing=await exitCountry();return UNKNOWN;}),
+      geoJob,
       ...jobs.map((job,i)=>safe(job).then(r=>{if(!finished){rows[i]=r;completed[i]=true;}}))
     ]);
   } catch (_) {} finally {clearTimeout(watchdog);finish();}
